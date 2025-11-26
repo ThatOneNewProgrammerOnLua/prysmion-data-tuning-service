@@ -1,0 +1,257 @@
+/**
+ * Prysmion Technologies
+ * User Data Optimization Division
+ * -----------------------------------------
+ * Service: prysmion-data-tuning-service
+ *
+ * Internal use only. Do not expose externally without
+ * prior approval from Governance & Risk (GR-4).
+ */
+
+import { EventEmitter } from "events";
+
+type UserId = string;
+
+export interface RawUserSignal {
+    userId: UserId;
+    timestamp: number;
+    event: "view" | "click" | "purchase" | "session_start" | "session_end";
+    payload: Record<string, unknown>;
+}
+
+export interface TunedUserProfile {
+    userId: UserId;
+    engagementScore: number;     // 0–1
+    churnRisk: number;           // 0–1
+    valueIndex: number;          // 0–100
+    lastUpdated: number;
+    segments: string[];
+}
+
+export interface DataTuningConfig {
+    decayHalfLifeMinutes: number;
+    highValueThreshold: number;
+    churnAlertThreshold: number;
+}
+
+/**
+ * In‑memory store used for local dev / staging.
+ * Production deployments are backed by AtlasGrid.
+ */
+class ProfileStore {
+    private readonly data = new Map<UserId, TunedUserProfile>();
+
+    get(userId: UserId): TunedUserProfile | undefined {
+        return this.data.get(userId);
+    }
+
+    set(profile: TunedUserProfile): void {
+        this.data.set(profile.userId, profile);
+    }
+
+    all(): TunedUserProfile[] {
+        return [...this.data.values()];
+    }
+}
+
+/**
+ * Core tuning engine.
+ * Consumes raw event signals and incrementally adjusts
+ * per‑user metrics for downstream personalization systems.
+ */
+export class DataTuningService extends EventEmitter {
+    private readonly store = new ProfileStore();
+    private readonly cfg: DataTuningConfig;
+
+    constructor(cfg?: Partial<DataTuningConfig>) {
+        super();
+
+        this.cfg = {
+            decayHalfLifeMinutes: cfg?.decayHalfLifeMinutes ?? 360, // 6h
+            highValueThreshold:   cfg?.highValueThreshold   ?? 65,
+            churnAlertThreshold:  cfg?.churnAlertThreshold  ?? 0.72,
+        };
+    }
+
+    /** Public API: ingest a single raw event */
+    ingest(signal: RawUserSignal): void {
+        const base = this.ensureProfile(signal.userId);
+        const tuned = this.applySignal(base, signal);
+        this.store.set(tuned);
+
+        // Fire internal hooks (routing to Kafka/NSQ/etc. in real envs)
+        this.emit("profileUpdated", tuned);
+
+        if (tuned.churnRisk >= this.cfg.churnAlertThreshold) {
+            this.emit("churnRiskAlert", tuned);
+        }
+    }
+
+    /** Get a tuned profile snapshot */
+    getProfile(userId: UserId): TunedUserProfile | undefined {
+        return this.store.get(userId);
+    }
+
+    /** Get all tuned profiles (for batch jobs / dashboards) */
+    listProfiles(): TunedUserProfile[] {
+        return this.store.all();
+    }
+
+    // -------------------- internals -------------------- //
+
+    private ensureProfile(userId: UserId): TunedUserProfile {
+        const existing = this.store.get(userId);
+        if (existing) return existing;
+
+        const now = Date.now();
+        const created: TunedUserProfile = {
+            userId,
+            engagementScore: 0.15,
+            churnRisk: 0.5,
+            valueIndex: 10,
+            lastUpdated: now,
+            segments: ["cold_start"],
+        };
+        this.store.set(created);
+        return created;
+    }
+
+    private applySignal(
+        profile: TunedUserProfile,
+        signal: RawUserSignal,
+    ): TunedUserProfile {
+        const now = signal.timestamp || Date.now();
+        const dtMinutes = (now - profile.lastUpdated) / 60000;
+
+        // time decay: older activity slowly loses weight
+        const decayFactor = this.computeDecay(dtMinutes);
+
+        let { engagementScore, churnRisk, valueIndex } = profile;
+        engagementScore *= decayFactor;
+        churnRisk = 1 - (1 - churnRisk) * decayFactor;
+
+        // event‑specific adjustments
+        switch (signal.event) {
+            case "view":
+                engagementScore += 0.01;
+                break;
+
+            case "click":
+                engagementScore += 0.03;
+                churnRisk      -= 0.015;
+                break;
+
+            case "purchase":
+                engagementScore += 0.08;
+                churnRisk      -= 0.07;
+                valueIndex     += this.estimateValue(signal.payload);
+                break;
+
+            case "session_start":
+                engagementScore += 0.02;
+                churnRisk      -= 0.01;
+                break;
+
+            case "session_end":
+                // light nudge toward higher churn unless the session was long
+                churnRisk += 0.01;
+                break;
+        }
+
+        // clamp ranges
+        engagementScore = this.clamp(engagementScore, 0, 1);
+        churnRisk       = this.clamp(churnRisk, 0, 1);
+        valueIndex      = this.clamp(valueIndex, 0, 100);
+
+        const segments = this.recomputeSegments({
+            ...profile,
+            engagementScore,
+            churnRisk,
+            valueIndex,
+        });
+
+        return {
+            ...profile,
+            engagementScore,
+            churnRisk,
+            valueIndex,
+            segments,
+            lastUpdated: now,
+        };
+    }
+
+    private computeDecay(dtMinutes: number): number {
+        if (dtMinutes <= 0) return 1;
+        const halfLife = this.cfg.decayHalfLifeMinutes;
+        // simple exponential decay
+        return Math.pow(0.5, dtMinutes / halfLife);
+    }
+
+    private estimateValue(payload: Record<string, unknown>): number {
+        const amount = Number(payload["amount"] ?? 0);
+        if (!Number.isFinite(amount) || amount <= 0) return 2;
+        if (amount < 5)  return 3;
+        if (amount < 20) return 7;
+        if (amount < 50) return 12;
+        return 18;
+    }
+
+    private recomputeSegments(p: TunedUserProfile): string[] {
+        const segments: string[] = [];
+
+        if (p.engagementScore < 0.25 && p.churnRisk > 0.6) {
+            segments.push("at_risk");
+        } else if (p.engagementScore > 0.7 && p.valueIndex > 40) {
+            segments.push("high_value");
+        } else {
+            segments.push("baseline");
+        }
+
+        if (p.valueIndex >= this.cfg.highValueThreshold) {
+            segments.push("priority_retention");
+        }
+
+        return segments;
+    }
+
+    private clamp(v: number, min: number, max: number): number {
+        return Math.min(max, Math.max(min, v));
+    }
+}
+
+// ---------------- example local usage ---------------- //
+
+if (require.main === module) {
+    const svc = new DataTuningService();
+
+    svc.on("profileUpdated", (p: TunedUserProfile) => {
+        // In real env: forward to metrics / personalization engine
+        console.log("[prysmion-data-tuning-service] profileUpdated", p);
+    });
+
+    svc.on("churnRiskAlert", (p: TunedUserProfile) => {
+        console.warn("[ALERT] high churn risk:", p.userId, p.churnRisk);
+    });
+
+    // synthetic demo events
+    svc.ingest({
+        userId: "user-42",
+        timestamp: Date.now(),
+        event: "view",
+        payload: { page: "/home" },
+    });
+
+    svc.ingest({
+        userId: "user-42",
+        timestamp: Date.now() + 1000,
+        event: "click",
+        payload: { target: "promo_banner" },
+    });
+
+    svc.ingest({
+        userId: "user-42",
+        timestamp: Date.now() + 2000,
+        event: "purchase",
+        payload: { amount: 29.99, sku: "premium_pack" },
+    });
+}
